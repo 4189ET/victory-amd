@@ -300,8 +300,10 @@ fn unspill(
     let mut other: [Option<usize>; 256] = [None; 256]; // the last such use
     let mut used = [false; 256];
     let mut parks: Vec<Option<(bool, u8, u8, u32)>> = Vec::with_capacity(list.len());
-    let mut written: Vec<Vec<u8>> = Vec::with_capacity(list.len());
-    let mut read: Vec<Vec<u8>> = Vec::with_capacity(list.len());
+    let mut written_arena: Vec<u8> = Vec::with_capacity(list.len() * 2);
+    let mut read_arena: Vec<u8> = Vec::with_capacity(list.len() * 2);
+    let mut written_spans: Vec<(u32, u16)> = Vec::with_capacity(list.len());
+    let mut read_spans: Vec<(u32, u16)> = Vec::with_capacity(list.len());
     for inst in list.iter() {
         let Some(name) = inst.name() else { return Vec::new() };
         let fields = inst.fields(wave64);
@@ -309,17 +311,17 @@ fn unspill(
         let Ok(effects) = effects(inst, &fields, name, lanes, vgprs) else {
             return Vec::new();
         };
-        let mut codes = Vec::new();
-        let mut from = Vec::new();
+        let w_start = written_arena.len() as u32;
+        let r_start = read_arena.len() as u32;
         if let Some((reads, writes)) = effects {
             for &reg in &writes {
                 if let Reg::S(c) = reg {
-                    codes.push(c);
+                    written_arena.push(c);
                 }
             }
             for &reg in &reads {
                 if let Reg::S(c) = reg {
-                    from.push(c);
+                    read_arena.push(c);
                 }
             }
             // An M0-relative read (`v_movrels_b32`) names every VGPR from its
@@ -341,8 +343,8 @@ fn unspill(
             }
         }
         parks.push(park);
-        written.push(codes);
-        read.push(from);
+        written_spans.push((w_start, (written_arena.len() as u32 - w_start) as u16));
+        read_spans.push((r_start, (read_arena.len() as u32 - r_start) as u16));
     }
     let leader = |i: usize| leaders.binary_search(&list[i].offset).is_ok();
     for reg in 0..256 {
@@ -381,6 +383,14 @@ fn unspill(
     // in the ped mesh programs). Only wave64 programs have pairs: a wave32 mask
     // is one dword, and a pair move of it with its neighbour would hide it.
     // instruction -> the instruction that completes its pair
+    let written_at = |i: usize| -> &[u8] {
+        let (start, len) = written_spans[i];
+        &written_arena[start as usize..start as usize + usize::from(len)]
+    };
+    let read_at = |i: usize| -> &[u8] {
+        let (start, len) = read_spans[i];
+        &read_arena[start as usize..start as usize + usize::from(len)]
+    };
     let partner = |i: usize| -> Option<usize> {
         let (save, reg, code, lane) = parks[i]?;
         if save {
@@ -390,8 +400,8 @@ fn unspill(
                     return Some(j);
                 }
                 if parks[j].is_some_and(|p| p.1 == reg && (p.3 == lane || p.3 == lane + 1))
-                    || written[j].contains(&code)
-                    || written[j].contains(&(code + 1))
+                    || written_at(j).contains(&code)
+                    || written_at(j).contains(&(code + 1))
                 {
                     return None;
                 }
@@ -409,9 +419,9 @@ fn unspill(
                     return Some(j);
                 }
                 if parks[j].is_some_and(|p| p.0 && p.1 == reg && (p.3 == lane || p.3 == lane + 1))
-                    || written[j].contains(&code)
-                    || written[j].contains(&(code + 1))
-                    || read[j].contains(&(code + 1))
+                    || written_at(j).contains(&code)
+                    || written_at(j).contains(&(code + 1))
+                    || read_at(j).contains(&(code + 1))
                 {
                     return None;
                 }
